@@ -265,6 +265,321 @@ point2.addEventListener(
 );
 
 
+/* =================================
+   ตั้งค่าระบบ (แก้ 4 ค่านี้ก่อนใช้งาน)
+================================= */
+
+const CONFIG = {
+
+    /* MQTT broker (WebSocket Secure) */
+    MQTT_URL: "wss://broker.hivemq.com:8884/mqtt",
+
+    /* ต้องตรงกับ BASE ในโค้ด ESP32 และตั้งให้ไม่ซ้ำใคร (ภาษาอังกฤษ/ตัวเลข) */
+    BASE_TOPIC: "st-radio-v3-CHANGE-ME",
+
+    /* Supabase Storage (bucket ต้องเป็น public) */
+    SUPABASE_URL: "https://YOUR-PROJECT.supabase.co",
+    SUPABASE_KEY: "YOUR-ANON-PUBLIC-KEY",
+    SUPABASE_BUCKET: "announcements"
+
+};
+
+
+/* =================================
+   MQTT + สถานะจุดกระจายเสียง
+================================= */
+
+const mqttClient = mqtt.connect(
+    CONFIG.MQTT_URL,
+    {
+        clientId:
+            "web-" + Math.random().toString(16).slice(2, 8),
+        reconnectPeriod: 3000
+    }
+);
+
+
+function setPointStatus(id, state) {
+
+    const text = {
+        online: "Online",
+        offline: "Offline",
+        unknown: "กำลังตรวจสอบ..."
+    }[state];
+
+    const color = {
+        online: "",
+        offline: "#ef4444",
+        unknown: "#9ca3af"
+    }[state];
+
+
+    const spans = [];
+
+    const pointInput =
+        document.getElementById("point" + id);
+
+    spans.push(
+        pointInput
+            .closest(".point-card")
+            .querySelector(".point-info span")
+    );
+
+    /* .device มี 4 อัน: หน้าแรก 2 + หน้าจุดกระจายเสียง 2 */
+    document
+        .querySelectorAll(".device")
+        .forEach((device, index) => {
+
+            if ((index % 2) + 1 === id) {
+
+                spans.push(
+                    device.querySelector(".device-info span")
+                );
+
+            }
+
+        });
+
+
+    spans.forEach((span) => {
+
+        span.innerHTML =
+            `<i></i> ${span.closest(".point-card") ? text.toUpperCase() : text}`;
+
+        span.querySelector("i").style.background =
+            color;
+
+    });
+
+
+    const detail = document.querySelectorAll(".device-detail");
+
+    if (detail[id - 1]) {
+
+        detail[id - 1].textContent =
+            state === "online"
+                ? "ESP32 • รอรับคำสั่ง"
+                : state === "offline"
+                    ? "ESP32 • ไม่ได้เชื่อมต่อ"
+                    : "ESP32 • ยังไม่ทราบสถานะ";
+
+    }
+
+}
+
+
+[1, 2].forEach((id) => setPointStatus(id, "unknown"));
+
+
+mqttClient.on("connect", () => {
+
+    mqttClient.subscribe(
+        `${CONFIG.BASE_TOPIC}/status/+`
+    );
+
+});
+
+
+mqttClient.on("close", () => {
+
+    [1, 2].forEach((id) => setPointStatus(id, "unknown"));
+
+});
+
+
+mqttClient.on("message", (topic, message) => {
+
+    const id =
+        parseInt(topic.split("/").pop(), 10);
+
+    if (id !== 1 && id !== 2) return;
+
+    setPointStatus(
+        id,
+        message.toString() === "online"
+            ? "online"
+            : "offline"
+    );
+
+});
+
+
+/* =================================
+   แปลงเสียงเป็น WAV 16kHz mono 16-bit
+================================= */
+
+async function blobToWav(blob) {
+
+    const arrayBuffer = await blob.arrayBuffer();
+
+    const ctx =
+        new (window.AudioContext || window.webkitAudioContext)();
+
+    const decoded =
+        await ctx.decodeAudioData(arrayBuffer);
+
+    ctx.close();
+
+
+    const rate = 16000;
+
+    const offline =
+        new OfflineAudioContext(
+            1,
+            Math.ceil(decoded.duration * rate),
+            rate
+        );
+
+    const source = offline.createBufferSource();
+
+    source.buffer = decoded;
+
+    source.connect(offline.destination);
+
+    source.start();
+
+
+    const rendered = await offline.startRendering();
+
+    return encodeWav(
+        rendered.getChannelData(0),
+        rate
+    );
+
+}
+
+
+function encodeWav(samples, rate) {
+
+    const buffer =
+        new ArrayBuffer(44 + samples.length * 2);
+
+    const view = new DataView(buffer);
+
+    const writeText = (offset, text) => {
+
+        for (let i = 0; i < text.length; i++) {
+
+            view.setUint8(offset + i, text.charCodeAt(i));
+
+        }
+
+    };
+
+    writeText(0, "RIFF");
+    view.setUint32(4, 36 + samples.length * 2, true);
+    writeText(8, "WAVE");
+    writeText(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, rate, true);
+    view.setUint32(28, rate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeText(36, "data");
+    view.setUint32(40, samples.length * 2, true);
+
+    let offset = 44;
+
+    for (let i = 0; i < samples.length; i++) {
+
+        const s =
+            Math.max(-1, Math.min(1, samples[i]));
+
+        view.setInt16(
+            offset,
+            s < 0 ? s * 0x8000 : s * 0x7fff,
+            true
+        );
+
+        offset += 2;
+
+    }
+
+    return new Blob([view], { type: "audio/wav" });
+
+}
+
+
+/* =================================
+   อัปโหลดไป Supabase Storage
+================================= */
+
+async function uploadAudio(wavBlob) {
+
+    const fileName =
+        `announce-${Date.now()}.wav`;
+
+    const response = await fetch(
+        `${CONFIG.SUPABASE_URL}/storage/v1/object/${CONFIG.SUPABASE_BUCKET}/${fileName}`,
+        {
+            method: "POST",
+            headers: {
+                apikey: CONFIG.SUPABASE_KEY,
+                Authorization: `Bearer ${CONFIG.SUPABASE_KEY}`,
+                "Content-Type": "audio/wav"
+            },
+            body: wavBlob
+        }
+    );
+
+    if (!response.ok) {
+
+        throw new Error(
+            "อัปโหลดเสียงไม่สำเร็จ: " +
+            await response.text()
+        );
+
+    }
+
+    return `${CONFIG.SUPABASE_URL}/storage/v1/object/public/${CONFIG.SUPABASE_BUCKET}/${fileName}`;
+
+}
+
+
+/* =================================
+   ประวัติการประกาศ
+================================= */
+
+function addHistory(targets, url) {
+
+    const time =
+        new Date().toLocaleString("th-TH");
+
+    ["history", "fullHistory"].forEach((id) => {
+
+        const box = document.getElementById(id);
+
+        const empty = box.querySelector(".empty-history");
+
+        if (empty) empty.remove();
+
+
+        const item = document.createElement("div");
+
+        item.className = "history-item";
+
+        const label = document.createElement("div");
+
+        label.textContent =
+            `${time} • จุดที่ ${targets.join(", ")}`;
+
+        const audio = document.createElement("audio");
+
+        audio.controls = true;
+        audio.src = url;
+        audio.style.width = "100%";
+
+        item.append(label, audio);
+
+        box.prepend(item);
+
+    });
+
+}
+
+
 /* =========================
    ส่งเสียง
 ========================= */
@@ -275,23 +590,7 @@ sendButton.addEventListener(
 
         if (!audioBlob) {
 
-            alert(
-                "กรุณาบันทึกเสียงก่อน"
-            );
-
-            return;
-
-        }
-
-
-        if (
-            !point1.checked &&
-            !point2.checked
-        ) {
-
-            alert(
-                "กรุณาเลือกจุดกระจายเสียง"
-            );
+            alert("กรุณาบันทึกเสียงก่อน");
 
             return;
 
@@ -300,103 +599,78 @@ sendButton.addEventListener(
 
         const targets = [];
 
+        if (point1.checked) targets.push(1);
 
-        if (point1.checked) {
+        if (point2.checked) targets.push(2);
 
-            targets.push("point1");
+
+        if (targets.length === 0) {
+
+            alert("กรุณาเลือกจุดกระจายเสียง");
+
+            return;
 
         }
 
 
-        if (point2.checked) {
+        if (!mqttClient.connected) {
 
-            targets.push("point2");
+            alert("ยังเชื่อมต่อระบบสื่อสารไม่ได้ กรุณาลองใหม่");
+
+            return;
 
         }
 
 
-        announcementStatus.textContent =
-            "📤 กำลังส่งเสียง...";
-
-
-        sendButton.disabled =
-            true;
-
+        sendButton.disabled = true;
 
         try {
 
-            const formData =
-                new FormData();
+            announcementStatus.textContent =
+                "⚙️ กำลังแปลงเสียง...";
 
-
-            formData.append(
-                "audio",
-                audioBlob,
-                "announcement.webm"
-            );
-
-
-            formData.append(
-                "targets",
-                JSON.stringify(targets)
-            );
-
-
-            const response =
-                await fetch(
-                    "http://localhost:3000/api/announcement",
-                    {
-                        method: "POST",
-                        body: formData
-                    }
-                );
-
-
-            const result =
-                await response.json();
-
-
-            if (!response.ok) {
-
-                throw new Error(
-                    result.message ||
-                    "ส่งเสียงไม่สำเร็จ"
-                );
-
-            }
+            const wavBlob =
+                await blobToWav(audioBlob);
 
 
             announcementStatus.textContent =
-                "✅ ส่งประกาศสำเร็จ";
+                "☁️ กำลังอัปโหลด...";
+
+            const url =
+                await uploadAudio(wavBlob);
 
 
-            console.log(
-                "Server:",
-                result
+            announcementStatus.textContent =
+                "📤 กำลังส่งคำสั่ง...";
+
+            mqttClient.publish(
+                `${CONFIG.BASE_TOPIC}/cmd`,
+                JSON.stringify({ targets, url })
             );
 
+
+            addHistory(targets, url);
+
+            announcementStatus.textContent =
+                "✅ ส่งประกาศสำเร็จ";
 
         } catch (error) {
 
             console.error(error);
 
-
             announcementStatus.textContent =
                 "❌ ส่งประกาศไม่สำเร็จ";
 
-
-            alert(
-                error.message
-            );
+            alert(error.message);
 
         }
 
-
-        sendButton.disabled =
-            false;
+        sendButton.disabled = false;
 
     }
 );
+
+
 /* =================================
    SIDEBAR NAVIGATION
 ================================= */
