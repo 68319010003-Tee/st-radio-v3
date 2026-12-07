@@ -517,7 +517,10 @@ async function uploadAudio(wavBlob) {
             method: "POST",
             headers: {
                 apikey: CONFIG.SUPABASE_KEY,
-                Authorization: `Bearer ${CONFIG.SUPABASE_KEY}`,
+                /* key แบบใหม่ (sb_publishable_...) ส่งเฉพาะ apikey; key แบบเก่า (anon JWT) ต้องส่ง Authorization ด้วย */
+                ...(CONFIG.SUPABASE_KEY.startsWith("sb_")
+                    ? {}
+                    : { Authorization: `Bearer ${CONFIG.SUPABASE_KEY}` }),
                 "Content-Type": "audio/wav"
             },
             body: wavBlob
