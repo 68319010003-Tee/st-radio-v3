@@ -278,8 +278,8 @@ const CONFIG = {
     BASE_TOPIC: "st-radio-v3-CHANGE-ME",
 
     /* Supabase Storage (bucket ต้องเป็น public) */
-    SUPABASE_URL: "https://YOUR-PROJECT.supabase.co",
-    SUPABASE_KEY: "YOUR-ANON-PUBLIC-KEY",
+    SUPABASE_URL: "https://uzoetjrzfpsbixpcqwlg.supabase.co",
+    SUPABASE_KEY: "sb_publishable_Jw1fmJZfTpntXIoq6vXwqA_cmZ_P5i7",
     SUPABASE_BUCKET: "announcements"
 
 };
